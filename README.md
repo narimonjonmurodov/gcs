@@ -48,6 +48,26 @@ During unmanned aerial vehicle (UAV) flights, operators frequently face the chal
 
 ---
 
+## Onboard AirUnit Integration (Edge Vision Pipeline)
+
+This Ground Control Station receives real-time target detections and geotagged telemetry from the companion **[Airborne Edge Vision & Telemetry System](https://github.com/narimonjonmurodov/uav-edge-vision)** running on the aircraft's **NVIDIA Jetson AGX Orin** over the **SIYI HM30 / MK32** wireless datalink (`192.168.144.0/24` subnet).
+
+### Network & Port Configuration for Dual-System Operation
+
+To link the onboard AirUnit with this Ground Control Station:
+
+1. **Ground Station Host (`GCS`):** Configure the ground laptop/PC Ethernet adapter connected to the SIYI MK32 ground unit with static IP **`192.168.144.20`** (subnet mask `255.255.255.0`).
+2. **Telemetry & Image Datalink (`TCP 5055`):** Launch this GCS application first (or let it listen on **`0.0.0.0:5055`**). The onboard `air_transmitter.py` daemon connects to **`192.168.144.20:5055`**, transfers each `640×640` target crop (`N.jpg`) and GPS metadata file (`N.txt`), and waits for a SHA-256 verified `ACK:<id>:OK` response before clearing onboard storage.
+3. **SIYI ZR10 Camera (`192.168.144.25`):** Remains accessible across the same bridge on **RTSP port `8554`** (`rtsp://192.168.144.25:8554/main.264`) for video and **UDP port `37260`** for gimbal/zoom control.
+
+| Link | Source | Destination | Port | Transport |
+| :--- | :--- | :--- | :--- | :--- |
+| **Target Crops & GPS Telemetry** | Jetson AGX Orin (`air_transmitter.py`) | Ground Station PC (`192.168.144.20`) | **`5055`** | TCP (SHA-256 Framed) |
+| **Live Camera Video** | SIYI ZR10 (`192.168.144.25`) | Jetson Orin / Ground Viewer | **`8554`** | RTSP / H.265 |
+| **Gimbal & Optical Zoom Control** | Jetson Orin / Ground Controller | SIYI ZR10 (`192.168.144.25`) | **`37260`** | UDP (SIYI CRC16 SDK) |
+
+---
+
 ## Standardized Mission Data Format
 
 Every recorded event is saved inside the active mission directory under `Documents/GCS_MNM_Data/` as a synchronized image and telemetry pair (`<id>.jpg` and `<id>.txt`) for straightforward integration with external GIS and reporting workflows:
