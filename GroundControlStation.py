@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
-import os
-import sys
+"""
+GCS: Human Detection - standalone app (FIXED receiver; UI and data format unchanged).
+See the DatalinkReceiver docstring below for the list of bugs fixed.
+"""
+
+import hashlib
 import json
+import os
+import re
 import socket
 import struct
-import hashlib
-import webbrowser
+import sys
+import threading
 import time
-from pathlib import Path
 from datetime import datetime
 
-from PyQt5.QtCore import Qt, pyqtSignal, QThread, QRectF, QFileSystemWatcher, QTimer
+from PyQt5.QtCore import QObject, pyqtSignal
+
+import webbrowser
+from pathlib import Path
+
+from PyQt5.QtCore import Qt, pyqtSignal, QRectF, QFileSystemWatcher, QTimer
 from PyQt5.QtGui import QPixmap, QPainter, QColor, QFont, QCursor
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -20,34 +30,54 @@ from PyQt5.QtWidgets import (
 )
 
 BASE_DATA_DIR = Path(os.path.expanduser("~")) / "Documents" / "GCS_MNM_Data"
+os.makedirs(BASE_DATA_DIR, exist_ok=True)
+
+# ----------------------------------------------------------------------------
+# Receiver fixes:
+#
+#Detection datalink receiver (TCP 5055) - FIXED version of GroundControlStation.ReceiverThread.
+#
+#Wire protocol is 100 % unchanged (air_transmitter.py does not need to know):
+#    [4B big-endian header len][header JSON][JPG][TXT]  ->  "ACK:<id>:OK\n" / "ACK:<id>:ERR_HASH\n"
+#Files are still written to Documents/GCS_MNM_Data/session_YYYY-mm-dd_HH-MM-SS/<id>.jpg|.txt
+#
+#Bugs fixed:
+# 1. STUCK RECEIVER (the "GCS receives nothing" bug). The old code served one connection
+#    at a time and blocked forever in recv() with no timeout. When the datalink died
+#    without a clean close (HM30 drop, Jetson reboot, transmitter restart) it never
+#    noticed, so every new connection from the Jetson waited in the listen backlog and
+#    never got an ACK. Now: every connection has its own thread, the NEWEST connection
+#    replaces the old one, TCP keepalive detects dead links, and a frame that stops
+#    half-way is dropped after FRAME_TIMEOUT_S.
+# 2. A retransmitted pair (ACK lost on the radio link) used to be treated as an ID
+#    conflict and opened a brand-new session folder. Now identical content is simply
+#    acknowledged again; only DIFFERENT content with the same id opens a new session.
+# 3. File names from the network were used as paths unchecked (path traversal).
+#    Header sizes are now validated too (garbage could allocate gigabytes).
+# 4. The QThread never stopped -> "QThread destroyed while running" crash on exit.
+#    stop() now closes sockets and joins the threads.
+# 5. On Windows SO_REUSEADDR lets two programs bind 5055 at once (one silently gets
+#    nothing). SO_EXCLUSIVEADDRUSE is used there; a busy port is reported clearly.
+# ----------------------------------------------------------------------------
+
 LISTEN_IP = "0.0.0.0"
 LISTEN_PORT = 5055
-
-os.makedirs(BASE_DATA_DIR, exist_ok=True)
+FRAME_TIMEOUT_S = 30.0          # max time for one started frame to finish arriving
+MAX_HEADER = 64 * 1024
+MAX_JPG = 64 * 1024 * 1024
+MAX_TXT = 1024 * 1024
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_\-]{1,64}\.(jpg|txt)$")
 
 
 def get_timestamp_session_name():
-    """Generates a structured timestamp for the run session folder."""
     return f"session_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
 
 
-def recv_exact(conn, num_bytes):
-    """Reads exact byte count from TCP stream without partial-packet desync."""
-    buf = bytearray()
-    while len(buf) < num_bytes:
-        chunk = conn.recv(min(65536, num_bytes - len(buf)))
-        if not chunk:
-            return None
-        buf.extend(chunk)
-    return bytes(buf)
-
-
 def parse_txt_content(raw_text):
-    """Parses raw telemetry text string directly in memory (zero extra disk reads)."""
     info = {
         "image_id": "N/A", "timestamp": "N/A", "latitude": "N/A", "longitude": "N/A",
         "altitude_msl_m": "N/A", "altitude_rel_m": "N/A", "heading_deg": "N/A",
-        "confidence": "N/A", "gps_status": "N/A", "raw_text": raw_text
+        "confidence": "N/A", "gps_status": "N/A", "raw_text": raw_text,
     }
     for line in raw_text.splitlines():
         if ":" in line:
@@ -59,7 +89,6 @@ def parse_txt_content(raw_text):
 
 
 def parse_txt_file(txt_path):
-    """Reads and parses a .txt file from disk (used for historical/manual browsing)."""
     if not os.path.exists(txt_path):
         info = parse_txt_content("")
         info["raw_text"] = "No GPS data (.txt) file found for this image."
@@ -73,110 +102,297 @@ def parse_txt_file(txt_path):
         return info
 
 
-class ReceiverThread(QThread):
-    # Direct zero-latency signal carrying (session_name, seq_id, jpg_path, txt_path, parsed_info)
-    capture_ready = pyqtSignal(str, str, str, str, dict)
-    status_changed = pyqtSignal(str)
+def _sha256_of_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
-    def __init__(self):
-        super().__init__()
+
+def _enable_keepalive(sock):
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    if sys.platform.startswith("win") and hasattr(socket, "SIO_KEEPALIVE_VALS"):
+        try:
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 5000, 2000))  # on, idle 5 s, interval 2 s
+        except OSError:
+            pass
+    else:
+        for opt, val in (("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, opt):
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+                except OSError:
+                    pass
+
+
+class _Stopped(Exception):
+    pass
+
+
+class DatalinkReceiver(QObject):
+    # (session_name, seq_id, jpg_path, txt_path, parsed_info)
+    capture_ready = pyqtSignal(str, str, str, str, dict)
+    # state: "listening" | "linked" | "error" ; text: human readable
+    status_changed = pyqtSignal(str, str)
+    log = pyqtSignal(str)
+
+    def __init__(self, base_dir, port=LISTEN_PORT, parent=None):
+        super().__init__(parent)
+        self.base_dir = base_dir
+        self.port = port
         self.current_session_name = None
         self.current_run_session = None
+        self.received_count = 0
+        self.last_rx_time = None
+        self._stop = threading.Event()
+        self._server = None
+        self._accept_thread = None
+        self._conn_lock = threading.Lock()
+        self._active_conn = None
+        self._handlers = []
+        self._write_lock = threading.Lock()
+        os.makedirs(self.base_dir, exist_ok=True)
 
-    def run(self):
-        while True:
+    # ------------------------------------------------------------------ control
+    def start(self):
+        if self._accept_thread and self._accept_thread.is_alive():
+            return
+        self._stop.clear()
+        self._accept_thread = threading.Thread(target=self._accept_loop, name="GCS-Accept", daemon=True)
+        self._accept_thread.start()
+
+    def stop(self):
+        self._stop.set()
+        srv = self._server
+        if srv is not None:
             try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-                    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    server.bind((LISTEN_IP, LISTEN_PORT))
-                    server.listen(5)
-                    self.status_changed.emit(f"LISTENING ON PORT {LISTEN_PORT}")
+                srv.close()
+            except OSError:
+                pass
+        with self._conn_lock:
+            conn = self._active_conn
+        if conn is not None:
+            self._kill(conn)
+        if self._accept_thread:
+            self._accept_thread.join(timeout=2.0)
+        for t in list(self._handlers):
+            t.join(timeout=2.0)
 
-                    while True:
-                        conn, addr = server.accept()
-                        # Disable Nagle's algorithm so ACKs leave immediately (zero 40-200ms stall)
-                        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        # 256KB socket buffer to prevent stalls alongside Mission Planner UDP MAVLink
-                        conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+    def is_running(self):
+        return bool(self._accept_thread and self._accept_thread.is_alive())
 
-                        self.status_changed.emit(f"AIR UNIT LINKED ({addr[0]})")
-                        with conn:
-                            try:
-                                while True:
-                                    raw_len_bytes = recv_exact(conn, 4)
-                                    if not raw_len_bytes:
-                                        break
+    # ------------------------------------------------------------------ internals
+    def _emit_status(self, state, text):
+        try:
+            self.status_changed.emit(state, text)
+        except RuntimeError:
+            pass
 
-                                    header_len = struct.unpack("!I", raw_len_bytes)[0]
-                                    header_bytes = recv_exact(conn, header_len)
-                                    if not header_bytes:
-                                        break
-                                    header = json.loads(header_bytes.decode("utf-8"))
+    def _emit_log(self, text):
+        try:
+            self.log.emit(f"{datetime.now().strftime('%H:%M:%S')}  {text}")
+        except RuntimeError:
+            pass
 
-                                    seq_id = str(header["id"])
+    @staticmethod
+    def _kill(conn):
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
 
-                                    jpg_bytes = recv_exact(conn, header["jpg_size"])
-                                    if not jpg_bytes:
-                                        break
+    def _open_server(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if sys.platform.startswith("win") and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((LISTEN_IP, self.port))
+        srv.listen(5)
+        srv.settimeout(0.5)
+        return srv
 
-                                    txt_bytes = recv_exact(conn, header["txt_size"])
-                                    if not txt_bytes:
-                                        break
+    def _accept_loop(self):
+        while not self._stop.is_set():
+            try:
+                self._server = self._open_server()
+            except OSError as e:
+                busy = getattr(e, "errno", None) in (98, 10048, 48)
+                msg = (f"PORT {self.port} IN USE - close the other GCS program" if busy
+                       else f"NETWORK ERROR ({e}) - retrying")
+                self._emit_status("error", msg)
+                self._stop.wait(2.0)
+                continue
 
-                                    # SHA-256 Integrity Check
-                                    if hashlib.sha256(jpg_bytes).hexdigest() != header["jpg_sha256"] or \
-                                       hashlib.sha256(txt_bytes).hexdigest() != header["txt_sha256"]:
-                                        conn.sendall(f"ACK:{seq_id}:ERR_HASH\n".encode("utf-8"))
-                                        continue
+            self._emit_status("listening", f"LISTENING ON PORT {self.port}")
+            self._emit_log(f"Listening on TCP {self.port}")
+            try:
+                while not self._stop.is_set():
+                    try:
+                        conn, addr = self._server.accept()
+                    except socket.timeout:
+                        continue
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+                    _enable_keepalive(conn)
+                    conn.settimeout(1.0)
 
-                                    # Conflict Check: If ID already exists in current session, start new session
-                                    conflict_found = False
-                                    if self.current_run_session is not None:
-                                        check_jpg = os.path.join(self.current_run_session, header["jpg_name"])
-                                        check_txt = os.path.join(self.current_run_session, header["txt_name"])
-                                        if os.path.exists(check_jpg) or os.path.exists(check_txt):
-                                            conflict_found = True
+                    # Newest connection wins: the Jetson only reconnects when its old link is dead.
+                    with self._conn_lock:
+                        old = self._active_conn
+                        self._active_conn = conn
+                    if old is not None:
+                        self._emit_log("New air-unit connection - closing the previous (dead) one")
+                        self._kill(old)
 
-                                    if self.current_run_session is None or conflict_found:
-                                        self.current_session_name = get_timestamp_session_name()
-                                        self.current_run_session = os.path.join(BASE_DATA_DIR, self.current_session_name)
-                                        os.makedirs(self.current_run_session, exist_ok=True)
+                    t = threading.Thread(target=self._handle_conn, args=(conn, addr),
+                                         name=f"GCS-Conn-{addr[0]}", daemon=True)
+                    self._handlers = [h for h in self._handlers if h.is_alive()] + [t]
+                    t.start()
+            except OSError as e:
+                if not self._stop.is_set():
+                    self._emit_status("error", f"NETWORK ADAPTER ERROR ({e}) - retrying")
+                    self._stop.wait(1.0)
+            finally:
+                try:
+                    self._server.close()
+                except OSError:
+                    pass
+                self._server = None
 
-                                    final_jpg = os.path.join(self.current_run_session, header["jpg_name"])
-                                    final_txt = os.path.join(self.current_run_session, header["txt_name"])
+    def _recv_exact(self, conn, n, idle_ok):
+        """Read exactly n bytes. While idle_ok and nothing read yet, waiting is unlimited
+        (the link may be quiet for minutes between detections); once a frame started,
+        it must complete within FRAME_TIMEOUT_S."""
+        buf = bytearray()
+        started = None if idle_ok else time.monotonic()
+        while len(buf) < n:
+            if self._stop.is_set():
+                raise _Stopped()
+            try:
+                chunk = conn.recv(min(65536, n - len(buf)))
+            except socket.timeout:
+                if started is not None and time.monotonic() - started > FRAME_TIMEOUT_S:
+                    raise TimeoutError("frame transfer stalled")
+                continue
+            if not chunk:
+                return None
+            if started is None:
+                started = time.monotonic()
+            buf.extend(chunk)
+        return bytes(buf)
 
-                                    tmp_jpg = final_jpg + ".tmp"
-                                    tmp_txt = final_txt + ".tmp"
+    def _handle_conn(self, conn, addr):
+        peer = addr[0]
+        self._emit_status("linked", f"AIR UNIT LINKED ({peer})")
+        self._emit_log(f"Air unit connected from {peer}")
+        reason = "closed by air unit"
+        try:
+            while not self._stop.is_set():
+                raw_len = self._recv_exact(conn, 4, idle_ok=True)
+                if not raw_len:
+                    break
+                header_len = struct.unpack("!I", raw_len)[0]
+                if not 0 < header_len <= MAX_HEADER:
+                    raise ValueError(f"bad header length {header_len}")
+                header_bytes = self._recv_exact(conn, header_len, idle_ok=False)
+                if not header_bytes:
+                    break
+                header = json.loads(header_bytes.decode("utf-8"))
 
-                                    # Atomic write without blocking hardware fsync()
-                                    with open(tmp_jpg, "wb") as f:
-                                        f.write(jpg_bytes)
-                                        f.flush()
-                                    with open(tmp_txt, "wb") as f:
-                                        f.write(txt_bytes)
-                                        f.flush()
+                seq_id = str(header["id"])
+                jpg_size, txt_size = int(header["jpg_size"]), int(header["txt_size"])
+                if not (0 <= jpg_size <= MAX_JPG and 0 <= txt_size <= MAX_TXT):
+                    raise ValueError(f"bad payload sizes jpg={jpg_size} txt={txt_size}")
 
-                                    os.replace(tmp_jpg, final_jpg)
-                                    os.replace(tmp_txt, final_txt)
+                jpg_bytes = self._recv_exact(conn, jpg_size, idle_ok=False)
+                if jpg_bytes is None:
+                    break
+                txt_bytes = self._recv_exact(conn, txt_size, idle_ok=False)
+                if txt_bytes is None:
+                    break
 
-                                    # Immediately authorize Jetson to delete its local copy
-                                    conn.sendall(f"ACK:{seq_id}:OK\n".encode("utf-8"))
+                jpg_sha = hashlib.sha256(jpg_bytes).hexdigest()
+                txt_sha = hashlib.sha256(txt_bytes).hexdigest()
+                if jpg_sha != header["jpg_sha256"] or txt_sha != header["txt_sha256"]:
+                    conn.sendall(f"ACK:{seq_id}:ERR_HASH\n".encode("utf-8"))
+                    self._emit_log(f"#{seq_id} checksum mismatch - asked air unit to resend")
+                    continue
 
-                                    # Parse telemetry in RAM and push directly to GUI thread
-                                    parsed_info = parse_txt_content(txt_bytes.decode("utf-8", errors="replace"))
-                                    self.capture_ready.emit(
-                                        self.current_session_name,
-                                        seq_id,
-                                        final_jpg,
-                                        final_txt,
-                                        parsed_info
-                                    )
+                jpg_name = str(header["jpg_name"])
+                txt_name = str(header["txt_name"])
+                if not (SAFE_NAME.match(jpg_name) and SAFE_NAME.match(txt_name)):
+                    raise ValueError(f"unsafe file names {header['jpg_name']!r} / {header['txt_name']!r}")
 
-                            except Exception as e:
-                                self.status_changed.emit(f"DATALINK INTERRUPTED ({e})")
-            except Exception:
-                self.status_changed.emit("NETWORK ADAPTER ERROR - RETRYING...")
-                time.sleep(1.0)
+                result = self._store(seq_id, jpg_name, txt_name, jpg_bytes, txt_bytes, jpg_sha, txt_sha)
+                # ACK only after the files are safely on disk (same rule as before).
+                conn.sendall(f"ACK:{seq_id}:OK\n".encode("utf-8"))
+
+                if result is None:
+                    self._emit_log(f"#{seq_id} duplicate (re-sent after lost ACK) - acknowledged again")
+                    continue
+                session_name, final_jpg, final_txt = result
+                self.received_count += 1
+                self.last_rx_time = datetime.now()
+                parsed = parse_txt_content(txt_bytes.decode("utf-8", errors="replace"))
+                self._emit_log(f"#{seq_id} received ({len(jpg_bytes) // 1024} KB, "
+                               f"GPS {parsed.get('gps_status', 'N/A')})")
+                try:
+                    self.capture_ready.emit(session_name, seq_id, final_jpg, final_txt, parsed)
+                except RuntimeError:
+                    pass
+        except _Stopped:
+            reason = "receiver stopped"
+        except Exception as e:  # noqa: BLE001
+            reason = f"{type(e).__name__}: {e}"
+        finally:
+            self._kill(conn)
+            with self._conn_lock:
+                still_active = self._active_conn is conn
+                if still_active:
+                    self._active_conn = None
+            if not still_active:
+                reason = "replaced by a newer connection"
+            if not self._stop.is_set():
+                self._emit_log(f"Air unit link ended ({reason})")
+                if still_active:
+                    self._emit_status("listening", f"LISTENING ON PORT {self.port} (link lost)")
+
+    def _store(self, seq_id, jpg_name, txt_name, jpg_bytes, txt_bytes, jpg_sha, txt_sha):
+        """Write the pair atomically. Returns (session, jpg, txt) or None for a duplicate."""
+        with self._write_lock:
+            if self.current_run_session is not None:
+                cj = os.path.join(self.current_run_session, jpg_name)
+                ct = os.path.join(self.current_run_session, txt_name)
+                if os.path.exists(cj) or os.path.exists(ct):
+                    try:
+                        same = (os.path.exists(cj) and os.path.exists(ct)
+                                and _sha256_of_file(cj) == jpg_sha and _sha256_of_file(ct) == txt_sha)
+                    except OSError:
+                        same = False
+                    if same:
+                        return None
+                    self.current_run_session = None  # real id conflict -> new session
+
+            if self.current_run_session is None:
+                self.current_session_name = get_timestamp_session_name()
+                self.current_run_session = os.path.join(self.base_dir, self.current_session_name)
+                os.makedirs(self.current_run_session, exist_ok=True)
+
+            final_jpg = os.path.join(self.current_run_session, jpg_name)
+            final_txt = os.path.join(self.current_run_session, txt_name)
+            for final, data in ((final_jpg, jpg_bytes), (final_txt, txt_bytes)):
+                tmp = final + ".tmp"
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                os.replace(tmp, final)
+            return self.current_session_name, final_jpg, final_txt
 
 
 class ZoomableImageViewer(QGraphicsView):
@@ -252,7 +468,7 @@ class TacticalGCSWindow(QMainWindow):
         self._populate_sessions_dropdown()
 
         # Zero-latency Datalink Engine
-        self.receiver = ReceiverThread()
+        self.receiver = DatalinkReceiver(str(BASE_DATA_DIR), LISTEN_PORT)
         self.receiver.capture_ready.connect(self.on_live_capture_received)
         self.receiver.status_changed.connect(self.on_status_changed)
         self.receiver.start()
@@ -432,6 +648,7 @@ class TacticalGCSWindow(QMainWindow):
         self.session_selector.blockSignals(True)
         self.session_selector.clear()
 
+        os.makedirs(BASE_DATA_DIR, exist_ok=True)
         all_entries = os.listdir(BASE_DATA_DIR)
         sessions = [
             d for d in all_entries
@@ -559,8 +776,15 @@ class TacticalGCSWindow(QMainWindow):
         elif self.capture_list.count() > 0 and self.capture_list.currentItem() is None:
             self.capture_list.setCurrentItem(self.capture_list.item(0))
 
-    def on_status_changed(self, status_text):
+    def on_status_changed(self, state, status_text):
+        color = {"linked": "#3fb950", "listening": "#58a6ff", "error": "#f85149"}.get(state, "#8b949e")
         self.link_badge.setText(status_text)
+        self.link_badge.setStyleSheet(f"background-color: #1f2937; color: {color}; padding: 5px 12px; border-radius: 4px; font-weight: bold;")
+
+    def closeEvent(self, event):
+        # FIX: stop the receiver threads/sockets before Qt tears down (old code crashed on exit)
+        self.receiver.stop()
+        event.accept()
 
     def on_item_selected(self, current, previous):
         if not current:
